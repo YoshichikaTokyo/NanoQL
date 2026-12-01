@@ -9,13 +9,15 @@ struct ScriptsView: View {
     @State private var showNew = false
     @State private var newFilename = ""
     @State private var newPath = ""
+    @State private var newContent = ""
     @State private var showBatchImport = false
     @State private var runTarget: ScriptNode? = nil
     @State private var importMessage: String? = nil
 
     var body: some View {
         NavigationStack {
-
+            // Same structure as CronsView: searchable on the outer
+            // container, the refreshable List below it.
             VStack(spacing: 0) {
             SearchHeader(text: $search, prompt: "搜索脚本")
             List {
@@ -26,7 +28,8 @@ struct ScriptsView: View {
             .listStyle(.plain)
             .refreshable { await load() }
             .scrollDismissesKeyboard(.interactively)
-
+            // Error banner floats above the list (see CronsView)
+            // so it never shifts the layout.
             .overlay(alignment: .top) {
                 if let errorText {
                     Text(errorText)
@@ -69,6 +72,12 @@ struct ScriptsView: View {
                             TextField("目录（留空为根目录）", text: $newPath)
                                 .autocapitalization(.none).disableAutocorrection(true)
                         }
+                        Section("内容（可选，可直接粘贴代码）") {
+                            TextEditor(text: $newContent)
+                                .font(.system(.caption, design: .monospaced))
+                                .autocapitalization(.none).disableAutocorrection(true)
+                                .frame(minHeight: 160)
+                        }
                     }
                     .navigationTitle("新建脚本")
                     .toolbar {
@@ -109,6 +118,9 @@ struct ScriptsView: View {
         }
     }
 
+    /// Remove a node from the local tree immediately (inside the swipe
+    /// transaction); a full reload racing the delete animation crashes
+    /// SwiftUI's list diffing.
     private func removeNodeLocally(_ target: ScriptNode) {
         func strip(_ nodes: [ScriptNode]) -> [ScriptNode] {
             nodes.compactMap { n in
@@ -130,11 +142,9 @@ struct ScriptsView: View {
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
-                guard let text = String(data: data, encoding: .utf8) else {
-                    failed.append(url.lastPathComponent)
-                    continue
-                }
-                try await api.saveScript(ScriptSavePayload(filename: url.lastPathComponent, content: text, path: ""))
+                // Multipart upload of raw bytes: no UTF-8 decode, so
+                // GBK-encoded scripts import as-is.
+                try await api.uploadScript(filename: url.lastPathComponent, path: "", data: data)
                 ok += 1
             } catch {
                 failed.append(url.lastPathComponent)
@@ -147,9 +157,10 @@ struct ScriptsView: View {
     private func createScript() async {
         guard let api = appState.api, !newFilename.isEmpty else { return }
         do {
-            try await api.saveScript(ScriptSavePayload(filename: newFilename, content: "", path: newPath))
+            try await api.saveScript(ScriptSavePayload(filename: newFilename, content: newContent, path: newPath))
             newFilename = ""
             newPath = ""
+            newContent = ""
             showNew = false
             await load()
         } catch {
@@ -163,7 +174,9 @@ struct ScriptsView: View {
         defer { isLoading = false }
         do {
             let result = try await api.listScripts()
-
+            // Skip the assignment when nothing changed: a pointless
+            // tree diff on every tab-appear reload makes the large
+            // title flicker.
             if result != roots { roots = result }
             errorText = nil
         } catch {
@@ -181,6 +194,7 @@ struct ScriptNodeRow: View {
     @State private var showRename = false
     @State private var newName = ""
     @State private var errorText: String? = nil
+    @State private var shareFile: ShareFile? = nil
 
     var body: some View {
         if node.isDirectory {
@@ -210,6 +224,12 @@ struct ScriptNodeRow: View {
                     newName = node.title
                     showRename = true
                 } label: { Label("重命名", systemImage: "pencil") }
+                Button {
+                    Task { await share() }
+                } label: { Label("分享", systemImage: "square.and.arrow.up") }.tint(.blue)
+            }
+            .sheet(item: $shareFile) { file in
+                ActivityView(items: [file.url])
             }
             .alert("重命名", isPresented: $showRename) {
                 TextField("新文件名", text: $newName)
@@ -226,7 +246,7 @@ struct ScriptNodeRow: View {
 
     private func delete() async {
         guard let api = appState.api else { return }
-
+        // Remove locally first, inside the swipe transaction.
         onRemove(node)
         do {
             try await api.deleteScript(ScriptRefPayload(filename: node.filename, path: node.path))
@@ -245,6 +265,37 @@ struct ScriptNodeRow: View {
             if !error.isCancellation { errorText = error.localizedDescription }
         }
     }
+
+    /// Download the script to a temp file and hand it to the iOS
+    /// native share sheet.
+    private func share() async {
+        guard let api = appState.api else { return }
+        do {
+            let data = try await api.downloadScript(filename: node.filename, path: node.path)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(node.filename)
+            try data.write(to: url, options: .atomic)
+            shareFile = ShareFile(url: url)
+        } catch {
+            if !error.isCancellation { errorText = error.localizedDescription }
+        }
+    }
+}
+
+/// Identifiable wrapper so a downloaded temp file can drive `.sheet(item:)`.
+struct ShareFile: Identifiable {
+    var id: String { url.path }
+    var url: URL
+}
+
+/// iOS native share sheet.
+struct ActivityView: UIViewControllerRepresentable {
+    var items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 struct ScriptEditorView: View {
@@ -386,9 +437,19 @@ struct ScriptEditorView: View {
         isSaving = true
         defer { isSaving = false }
         do {
-            try await api.saveScript(ScriptSavePayload(filename: node.filename, content: content, path: node.path))
+            // PUT updates an existing script (upstream semantics);
+            // fall back to POST save on panels without the PUT route.
+            do {
+                try await api.updateScript(ScriptSavePayload(filename: node.filename, content: content, path: node.path))
+            } catch let e as APIError {
+                if case .server(let code, _) = e, code == 404 || code == 405 {
+                    try await api.saveScript(ScriptSavePayload(filename: node.filename, content: content, path: node.path))
+                } else {
+                    throw e
+                }
+            }
             original = content
-
+            // Server records a history version on save (scripts/history).
             if let pid = appState.currentProfileID {
                 ScriptHistory.clearDraft(profileID: pid, filename: node.filename, path: node.path)
             }

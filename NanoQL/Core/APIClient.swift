@@ -21,7 +21,8 @@ enum APIError: LocalizedError {
 }
 
 extension Error {
-
+    /// True when the error just means the work was cancelled (e.g. the user
+    /// switched tabs mid-request). Such errors should never be shown.
     var isCancellation: Bool {
         if self is CancellationError { return true }
         if let u = self as? URLError, u.code == .cancelled { return true }
@@ -29,6 +30,9 @@ extension Error {
     }
 }
 
+/// Qinglong API client. Supports both auth systems:
+/// - password mode: /api/* with panel JWT (login + optional 2FA)
+/// - openAPI mode: /open/* with app token from client_id/client_secret
 final class APIClient {
     private(set) var profile: ServerProfile
     private var token: String? {
@@ -51,6 +55,8 @@ final class APIClient {
         restoreToken()
     }
 
+    /// Persist the session token so relaunching the app does not force a
+    /// fresh password login (which also triggers a panel login alert).
     private func persistToken() {
         if let token, !token.isEmpty {
             KeychainStore.set(token, for: KeychainStore.tokenKey(profile.id))
@@ -80,11 +86,13 @@ final class APIClient {
             KeychainStore.delete(KeychainStore.tokenExpiryKey(profile.id))
             return
         }
-
+        // Assign without triggering didSet persistence loops is unnecessary:
+        // didSet simply re-saves the same values.
         token = saved
         tokenExpiry = expiry
     }
 
+    /// Expiry from a JWT's `exp` claim, when present.
     private static func jwtExpiry(_ jwt: String) -> Date? {
         let parts = jwt.split(separator: ".")
         guard parts.count >= 2 else { return nil }
@@ -129,10 +137,15 @@ final class APIClient {
 
     private var apiPrefix: String { profile.authMode == .password ? "/api" : "/open" }
 
+    /// The configured session (TLS delegate included), shared with the
+    /// script-output websocket so mTLS / private-CA profiles work there too.
     var urlSession: URLSession { session }
 
+    /// Current bearer token, refreshing it if needed (SockJS auth query).
     func currentToken() async throws -> String { try await ensureToken() }
 
+    /// SockJS websocket-transport URL for the panel's broadcast channel
+    /// ({baseUrl}/api/ws). The server authenticates via ?token=<jwt>.
     func webSocketURL(token: String) -> URL? {
         guard let base = baseURL,
               var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
@@ -143,6 +156,8 @@ final class APIClient {
         comps.queryItems = [URLQueryItem(name: "token", value: token)]
         return comps.url
     }
+
+    // MARK: - Auth
 
     func login(password: String, twoFactorCode: String? = nil) async throws {
         guard profile.authMode == .password else { return }
@@ -157,7 +172,7 @@ final class APIClient {
             }
             throw APIError.twoFactorRequired
         } catch let e as APIError {
-
+            // Panel returns code 420 (empty message) when 2FA is required.
             if case .server(let code, let msg) = e,
                code == 420 || msg.contains("两步") || msg.lowercased().contains("two") {
                 throw APIError.twoFactorRequired
@@ -190,12 +205,14 @@ final class APIClient {
     private func ensureToken() async throws -> String {
         if let t = token {
             if let exp = tokenExpiry, exp < Date() {
-
+                // expired open token: refresh below
             } else {
                 return t
             }
         }
-
+        // Coalesce concurrent token fetches: pages like the dashboard
+        // fire many requests at once, and parallel logins can invalidate
+        // each other's tokens, leaving some requests with 401s.
         if let task = tokenTask { return try await task.value }
         let task = Task<String, Error> { [weak self] in
             guard let self else { throw APIError.notLoggedIn }
@@ -235,6 +252,8 @@ final class APIClient {
         }
     }
 
+    // MARK: - Core request plumbing
+
     private func perform<T: Decodable>(url: URL, method: String, body: Data?, authorized: Bool) async throws -> T {
         let data = try await performData(url: url, method: method, body: body, authorized: authorized)
         return try decodeEnvelope(data)
@@ -252,7 +271,7 @@ final class APIClient {
         req.httpBody = body
         let (data, response) = try await dataWithRetry(req)
         if let http = response as? HTTPURLResponse, http.statusCode == 401, authorized {
-
+            // token may have expired: clear and retry once
             token = nil
             tokenExpiry = nil
             let t = try await ensureToken()
@@ -263,11 +282,18 @@ final class APIClient {
         return data
     }
 
+    /// One request with a single retry for transient connection failures.
+    /// Returning from the background (or LiveContainer suspension) often
+    /// kills the first request with NSURLErrorNetworkConnectionLost while
+    /// the network stack wakes up; retrying once after a short pause
+    /// hides that. Only GETs are retried so writes can't double-submit.
     private func dataWithRetry(_ req: URLRequest) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(for: req)
         } catch {
-
+            // View switching cancels in-flight requests; surface that as a
+            // cancellation so callers can stay silent instead of showing
+            // "网络错误：已取消".
             if error.isCancellation { throw CancellationError() }
             let ns = error as NSError
             let transient: Set<Int> = [
@@ -295,6 +321,9 @@ final class APIClient {
         var message: String?
     }
 
+    /// Decode a list response that may be a bare array (data: [...]) or a
+    /// paged wrapper (data: { data: [...], total: n }) depending on endpoint
+    /// and panel version.
     private func decodeList<T: Decodable>(_ data: Data) throws -> [T] {
         let decoder = JSONDecoder()
         if let env = try? decoder.decode(APIEnvelope<[T]>.self, from: data) {
@@ -324,7 +353,7 @@ final class APIClient {
         } catch let e as APIError {
             throw e
         } catch {
-
+            // Some endpoints return data as plain string; try String fallback
             if T.self == String.self {
                 if let env = try? decoder.decode(APIEnvelope<String>.self, from: data) {
                     if env.code != 200 { throw APIError.server(code: env.code, message: env.message ?? "") }
@@ -335,6 +364,7 @@ final class APIClient {
         }
     }
 
+    /// Request with full path (used for auth endpoints).
     private func rawRequest<T: Decodable, B: Encodable>(path: String, method: String, jsonBody: B?, authorized: Bool) async throws -> T {
         guard let base = baseURL else { throw APIError.invalidURL }
         let url = base.appendingPathComponent(path)
@@ -343,6 +373,7 @@ final class APIClient {
         return try await perform(url: url, method: method, body: bodyData, authorized: authorized)
     }
 
+    /// Request relative to the active API prefix (/api or /open).
     func request<T: Decodable>(path: String, method: String = "GET", query: [String: String] = [:]) async throws -> T {
         guard let base = baseURL else { throw APIError.invalidURL }
         var comps = URLComponents(url: base.appendingPathComponent(apiPrefix + path), resolvingAgainstBaseURL: false)!
@@ -360,6 +391,7 @@ final class APIClient {
         return try await perform(url: url, method: method, body: bodyData, authorized: true)
     }
 
+    /// List request tolerant of bare-array and paged-wrapper shapes.
     func requestList<T: Decodable>(path: String, query: [String: String] = [:]) async throws -> [T] {
         guard let base = baseURL else { throw APIError.invalidURL }
         var comps = URLComponents(url: base.appendingPathComponent(apiPrefix + path), resolvingAgainstBaseURL: false)!
@@ -380,6 +412,7 @@ final class APIClient {
         return try decodeList(data)
     }
 
+    /// Panel-only request (/api) regardless of auth mode (apps, dashboard, user).
     func panelRequest<T: Decodable>(path: String, method: String = "GET", query: [String: String] = [:]) async throws -> T {
         guard let base = baseURL else { throw APIError.invalidURL }
         var comps = URLComponents(url: base.appendingPathComponent("/api" + path), resolvingAgainstBaseURL: false)!
@@ -394,6 +427,8 @@ final class APIClient {
         let bodyData = try? JSONEncoder().encode(jsonBody)
         return try await perform(url: url, method: method, body: bodyData, authorized: true)
     }
+
+    // MARK: - Crons
 
     func listCrons(search: String = "", queryString: String? = nil) async throws -> [CronItem] {
         var q: [String: String] = [:]
@@ -413,8 +448,16 @@ final class APIClient {
     func cronLog(_ id: Int) async throws -> String { try await request(path: "/crons/\(id)/log") }
     func cronDetail(_ id: Int) async throws -> CronItem { try await request(path: "/crons/detail", query: ["id": String(id)]) }
 
+    /// Chunked cron log read (the web follow protocol): the first call
+    /// (no offset) returns the tail plus a cursor; later calls pass
+    /// offset/cursor/previousPath and receive only the new bytes, with
+    /// `status` telling whether the task is still running. Older panels
+    /// return the whole log as a plain string instead.
     func cronLogChunk(_ id: Int, offset: Int? = nil, cursor: String? = nil, previousPath: String? = nil) async throws -> LogChunk {
-
+        // Remember per profile whether the chunk protocol works: on old
+        // panels every chunk attempt downloads the whole log and fails
+        // to decode, then the fallback downloads it again — half the
+        // traffic once we stop trying.
         let key = "logChunkOK.\(profile.id)"
         if UserDefaults.standard.object(forKey: key) as? Bool == false {
             let text: String = try await request(path: "/crons/\(id)/log")
@@ -444,6 +487,8 @@ final class APIClient {
         let _: EmptyData = try await request(path: "/crons/views/move", method: "PUT", jsonBody: Move(fromIndex: fromIndex, toIndex: toIndex, id: id))
     }
 
+    // MARK: - Envs
+
     func listEnvs(search: String = "") async throws -> [EnvItem] {
         try await requestList(path: "/envs", query: search.isEmpty ? [:] : ["searchValue": search])
     }
@@ -457,6 +502,8 @@ final class APIClient {
         let _: EmptyData = try await request(path: "/envs/\(id)/move", method: "PUT", jsonBody: Move(fromIndex: fromIndex, toIndex: toIndex))
     }
 
+    // MARK: - Subscriptions
+
     func listSubscriptions() async throws -> [SubscriptionItem] {
         try await requestList(path: "/subscriptions")
     }
@@ -469,12 +516,61 @@ final class APIClient {
     func disableSubscriptions(_ ids: [Int]) async throws { let _: EmptyData = try await request(path: "/subscriptions/disable", method: "PUT", jsonBody: ids) }
     func subscriptionLog(_ id: Int) async throws -> String { try await request(path: "/subscriptions/\(id)/log") }
 
+    // MARK: - Scripts
+
     func listScripts() async throws -> [ScriptNode] { try await requestList(path: "/scripts") }
     func scriptContent(filename: String, path: String) async throws -> String {
-
+        // GET /scripts/:file is deprecated (410); use /scripts/detail?file=&path=
         try await request(path: "/scripts/detail", query: ["file": filename, "path": path])
     }
     func saveScript(_ p: ScriptSavePayload) async throws { let _: EmptyData = try await request(path: "/scripts", method: "POST", jsonBody: p) }
+    func updateScript(_ p: ScriptSavePayload) async throws { let _: EmptyData = try await request(path: "/scripts", method: "PUT", jsonBody: p) }
+
+    /// Upload a script file via multipart (POST /scripts `file` field).
+    /// Sends raw bytes with no UTF-8 decoding, so GBK-encoded or large
+    /// scripts import fine; uploads don't record history.
+    func uploadScript(filename: String, path: String, data: Data) async throws {
+        guard let base = baseURL else { throw APIError.invalidURL }
+        let url = base.appendingPathComponent(apiPrefix + "/scripts")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(try await ensureToken())", forHTTPHeaderField: "Authorization")
+        let boundary = "Boundary-\(UUID().uuidString)"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var body = Data()
+        func field(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        field("filename", filename)
+        field("path", path)
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        req.httpBody = body
+        req.timeoutInterval = 300
+        let (respData, _) = try await session.data(for: req)
+        let probe = try JSONDecoder().decode(CodeProbe.self, from: respData)
+        if probe.code != 200 {
+            throw APIError.server(code: probe.code, message: probe.message ?? "")
+        }
+    }
+
+    /// Download a script's raw bytes (POST /scripts/download).
+    func downloadScript(filename: String, path: String) async throws -> Data {
+        guard let base = baseURL else { throw APIError.invalidURL }
+        let url = base.appendingPathComponent(apiPrefix + "/scripts/download")
+        let body = try? JSONEncoder().encode(ScriptRefPayload(filename: filename, path: path))
+        let data = try await performData(url: url, method: "POST", body: body, authorized: true)
+        // On error the panel returns a JSON envelope instead of bytes.
+        if let probe = try? JSONDecoder().decode(CodeProbe.self, from: data), probe.code != 200 {
+            throw APIError.server(code: probe.code, message: probe.message ?? "")
+        }
+        return data
+    }
     func scriptHistoryList(filename: String, path: String) async throws -> ScriptHistoryList {
         try await request(path: "/scripts/history", query: ["filename": filename, "path": path])
     }
@@ -492,6 +588,8 @@ final class APIClient {
     func runScript(_ p: ScriptRefPayload) async throws -> Int { try await request(path: "/scripts/run", method: "PUT", jsonBody: p) }
     func stopScript(_ p: ScriptRefPayload) async throws { let _: EmptyData = try await request(path: "/scripts/stop", method: "PUT", jsonBody: p) }
 
+    // MARK: - Dependencies
+
     func listDependencies(type: Int? = nil, search: String = "") async throws -> [DependencyItem] {
         func fetch(typeParam: String?) async throws -> [DependencyItem] {
             var q: [String: String] = [:]
@@ -502,7 +600,12 @@ final class APIClient {
         guard let t = type else { return try await fetch(typeParam: nil) }
         let clamped = min(max(t, 0), 2)
         let name = ["nodejs", "python3", "linux"][clamped]
-
+        // Panel versions disagree on the `type` query semantics: newer
+        // servers map it through the DependenceTypes enum by NAME, older
+        // ones expect the NUMBER, and some ignore it entirely. Probe
+        // once per profile and remember what worked, so each tab fetches
+        // only its own (small) slice like the web UI instead of the
+        // whole dependency list with logs.
         let modeKey = "depsTypeMode.\(profile.id)"
         switch UserDefaults.standard.string(forKey: modeKey) {
         case "name":
@@ -529,12 +632,13 @@ final class APIClient {
                 return byNum
             }
             if !byName.isEmpty || !byNum.isEmpty {
-
+                // Param ignored by this panel: filter locally.
                 UserDefaults.standard.set("client", forKey: modeKey)
                 let all = byName.count >= byNum.count ? byName : byNum
                 return all.filter { $0.type == clamped }
             }
-
+            // Both empty: legitimately no deps of this type (don't lock
+            // a mode yet so a later probe can still succeed).
             return byName
         }
     }
@@ -543,13 +647,15 @@ final class APIClient {
     func forceDeleteDependencies(_ ids: [Int]) async throws { let _: EmptyData = try await request(path: "/dependencies/force", method: "DELETE", jsonBody: ids) }
     func reinstallDependencies(_ ids: [Int]) async throws { let _: EmptyData = try await request(path: "/dependencies/reinstall", method: "PUT", jsonBody: ids) }
     func dependencyLog(_ id: Int) async throws -> String {
-
+        // No /dependencies/:id/log endpoint; the log lines live on the record.
         let dep: DependencyItem = try await request(path: "/dependencies/\(id)")
         return (dep.log ?? []).joined(separator: "\n")
     }
 
-    func listConfigs() async throws -> [String] {
+    // MARK: - Configs
 
+    func listConfigs() async throws -> [String] {
+        // /configs/files returns [{title, value}]; older panels returned [String].
         struct ConfigFileItem: Decodable { var title: String?; var value: String? }
         if let items: [ConfigFileItem] = try? await requestList(path: "/configs/files") {
             return items.compactMap { $0.title ?? $0.value }
@@ -557,19 +663,23 @@ final class APIClient {
         return try await requestList(path: "/configs")
     }
     func configContent(_ name: String) async throws -> String {
-
+        // GET /configs/:file is deprecated (410); use /configs/detail?path=
         try await request(path: "/configs/detail", query: ["path": name])
     }
     func saveConfig(_ p: ConfigSavePayload) async throws { let _: EmptyData = try await request(path: "/configs/save", method: "POST", jsonBody: p) }
 
+    // MARK: - Logs
+
     func listLogs() async throws -> [LogNode] { try await requestList(path: "/logs") }
     func logContent(_ path: String) async throws -> String {
-
+        // GET /logs/:file is deprecated (410); use /logs/detail?path=&file=
         let parts = path.split(separator: "/").map(String.init)
         let file = parts.last ?? path
         let dir = parts.dropLast().joined(separator: "/")
         return try await request(path: "/logs/detail", query: ["path": dir, "file": file])
     }
+
+    // MARK: - System
 
     func systemInfo() async throws -> SystemInfo { try await request(path: "/system") }
     func sendNotify(title: String, content: String) async throws {
@@ -577,7 +687,7 @@ final class APIClient {
         let _: EmptyData = try await request(path: "/system/notify", method: "PUT", jsonBody: N(title: title, content: content))
     }
     func systemConfig() async throws -> SystemConfig {
-
+        // Response nests the fields under `info` (back/data/system.ts).
         struct Wrap: Decodable { var info: SystemConfig? }
         if let w: Wrap = try? await panelRequest(path: "/system/config"), let info = w.info {
             return info
@@ -585,7 +695,7 @@ final class APIClient {
         return try await panelRequest(path: "/system/config")
     }
     func updateSystemConfig(_ c: SystemConfig) async throws {
-
+        // Panel exposes per-field endpoints, no single PUT /system/config.
         func putString(_ path: String, _ key: String, _ v: String?) async throws {
             guard let v else { return }
             let _: EmptyData = try await panelRequest(path: path, method: "PUT", jsonBody: [key: v])
@@ -608,7 +718,7 @@ final class APIClient {
         }
     }
     func runCommand(_ command: String) async throws -> String {
-
+        // PUT /api/system/command-run streams plain text output.
         guard let base = baseURL else { throw APIError.invalidURL }
         let url = base.appendingPathComponent("/api/system/command-run")
         let bodyData = try? JSONEncoder().encode(["command": command])
@@ -620,6 +730,8 @@ final class APIClient {
     }
     func doUpdate() async throws { let _: EmptyData = try await panelRequest(path: "/system/update", method: "PUT", jsonBody: EmptyData()) }
 
+    // MARK: - Dashboard (panel)
+
     func dashboardOverview() async throws -> DashboardOverview { try await panelRequest(path: "/dashboard/overview") }
     func dashboardTrend(days: Int = 7) async throws -> [TrendPoint] { try await panelRequestList(path: "/dashboard/trend", query: ["days": String(days)]) }
     func dashboardTopTime() async throws -> [TopTask] { try await panelRequestList(path: "/dashboard/top-time") }
@@ -627,6 +739,8 @@ final class APIClient {
     func dashboardRuntime() async throws -> RuntimeInfo { try await panelRequest(path: "/dashboard/runtime") }
     func dashboardLabels() async throws -> [LabelStat] { try await panelRequestList(path: "/dashboard/labels") }
     func dashboardSystem() async throws -> SystemRuntime { try await panelRequest(path: "/dashboard/system") }
+
+    // MARK: - User (panel)
 
     func userInfo() async throws -> UserInfo { try await panelRequest(path: "/user/") }
     func updatePassword(username: String, newPassword: String) async throws {
@@ -648,14 +762,18 @@ final class APIClient {
     func notificationConfig() async throws -> NotificationConfig { try await panelRequest(path: "/user/notification") }
     func updateNotificationConfig(_ c: NotificationConfig) async throws { let _: EmptyData = try await panelRequest(path: "/user/notification", method: "PUT", jsonBody: c) }
 
+    // MARK: - Apps (panel)
+
     func listApps() async throws -> [AppItem] { try await panelRequestList(path: "/apps") }
     func createApp(_ p: AppPayload) async throws -> AppItem { try await panelRequest(path: "/apps", method: "POST", jsonBody: p) }
     func updateApp(_ p: AppPayload) async throws { let _: EmptyData = try await panelRequest(path: "/apps", method: "PUT", jsonBody: p) }
     func deleteApps(_ ids: [Int]) async throws { let _: EmptyData = try await panelRequest(path: "/apps", method: "DELETE", jsonBody: ids) }
     func resetAppSecret(_ id: Int) async throws -> AppItem { try await panelRequest(path: "/apps/\(id)/reset-secret", method: "PUT", jsonBody: EmptyData()) }
 
-    func exportData() async throws -> Data {
+    // MARK: - Backup (panel data export/import)
 
+    func exportData() async throws -> Data {
+        // PUT /api/system/data/export returns a tgz stream.
         guard let base = baseURL else { throw APIError.invalidURL }
         let url = base.appendingPathComponent("/api/system/data/export")
         var req = URLRequest(url: url)
@@ -663,7 +781,8 @@ final class APIClient {
         req.setValue("Bearer \(try await ensureToken())", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 300
         let (data, _) = try await session.data(for: req)
-
+        // On failure the panel returns a JSON envelope instead of the tgz;
+        // don't silently save that as a "backup".
         let isGzip = data.count >= 2 && data[data.startIndex] == 0x1f && data[data.index(after: data.startIndex)] == 0x8b
         if !isGzip {
             if let probe = try? JSONDecoder().decode(CodeProbe.self, from: data), probe.code != 200 {
@@ -691,10 +810,14 @@ final class APIClient {
         req.httpBody = body
         req.timeoutInterval = 300
         let (respData, _) = try await session.data(for: req)
-
+        // Server replies {code:200, data: "<tar output>"}; decoding as
+        // EmptyData would always fail on the string payload.
         let _: String = try decodeEnvelope(respData)
     }
 
+    /// Apply imported data. The panel only unpacks the upload into tmp;
+    /// `PUT /system/reload {"type":"data"}` runs `ql reload data` and
+    /// restarts the panel process, so the response may never arrive.
     func reloadData() async {
         guard let base = baseURL else { return }
         let url = base.appendingPathComponent("/api/system/reload")
